@@ -1,0 +1,69 @@
+
+name: Generate Cedar Cargo Whitelist
+
+on:
+  workflow_dispatch:
+
+jobs:
+  generate-whitelist:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Clone repositories
+        run: |
+          git clone --depth 1 https://github.com/cedar-policy/cedar-spec
+          cd cedar-spec
+          git clone --depth 1 https://github.com/cedar-policy/cedar
+
+      - name: Install Rust
+        run: |
+          rustup update stable
+          rustup default stable
+
+      - name: Resolve Cargo dependencies
+        working-directory: cedar-spec/cedar-lean-cli
+        run: cargo generate-lockfile
+
+      - name: Generate whitelist
+        working-directory: cedar-spec/cedar-lean-cli
+        run: |
+          python3 <<'PY'
+          import tomllib
+          import pathlib
+
+          lock = tomllib.loads(pathlib.Path("Cargo.lock").read_text())
+
+          crates = sorted(
+              (p["name"], p["version"])
+              for p in lock["package"]
+              if p.get("source", "").startswith("registry+")
+          )
+
+          pathlib.Path("crate-whitelist.txt").write_text(
+              "\n".join(sorted({n for n, v in crates})) + "\n"
+          )
+
+          pathlib.Path("crate-versions.txt").write_text(
+              "\n".join(f"{n}@{v}" for n, v in crates) + "\n"
+          )
+
+          pathlib.Path("crate-urls.txt").write_text(
+              "\n".join(
+                  f"https://static.crates.io/crates/{n}/{n}-{v}.crate"
+                  for n, v in crates
+              ) + "\n"
+          )
+
+          print(f"Total package versions: {len(crates)}")
+          print(pathlib.Path("crate-whitelist.txt").read_text())
+          PY
+
+      - name: Upload whitelist
+        uses: actions/upload-artifact@v4
+        with:
+          name: cedar-cargo-whitelist
+          path: |
+            cedar-spec/cedar-lean-cli/Cargo.lock
+            cedar-spec/cedar-lean-cli/crate-whitelist.txt
+            cedar-spec/cedar-lean-cli/crate-versions.txt
+            cedar-spec/cedar-lean-cli/crate-urls.txt

@@ -1,4 +1,4 @@
-name: Build Cedar Cargo Whitelist Executable
+name: Build Cedar Lean CLI
 
 on:
   workflow_dispatch:
@@ -8,114 +8,60 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.13"
-
-      - name: Install build tool and Rust
+      - name: Clone repositories
         run: |
-          python -m pip install pyinstaller==6.22.3
+          git clone --depth 1 https://github.com/cedar-policy/cedar-spec
+          git clone --depth 1 https://github.com/cedar-policy/cedar cedar-spec/cedar
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y protobuf-compiler unzip
           rustup update stable
           rustup default stable
 
-      - name: Create executable source
+          curl -fsSL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -o elan-init.sh
+          bash elan-init.sh -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+
+      - name: Download cvc5
         run: |
-          cat > cedar-whitelist.py <<'PY'
-          import argparse
-          import os
-          from pathlib import Path
-          import shutil
-          import subprocess
-          import sys
-          import tempfile
-          import tomllib
+          curl -fsSL -o cvc5.zip \
+            https://github.com/cvc5/cvc5/releases/download/cvc5-1.2.1/cvc5-Linux-x86_64-static.zip
+          unzip -q cvc5.zip
 
-          def main():
-              parser = argparse.ArgumentParser()
-              parser.add_argument(
-                  "--output-dir",
-                  type=Path,
-                  default=Path("cedar-whitelist"),
-              )
-              output = parser.parse_args().output_dir.resolve()
-              output.mkdir(parents=True, exist_ok=True)
+      - name: Build Lean libraries
+        working-directory: cedar-spec/cedar-lean-ffi
+        run: ./build_lean_lib.sh
 
-              # Restore library paths for external programs.
-              env = os.environ.copy()
-              if getattr(sys, "frozen", False):
-                  if "LD_LIBRARY_PATH_ORIG" in env:
-                      env["LD_LIBRARY_PATH"] = env["LD_LIBRARY_PATH_ORIG"]
-                  else:
-                      env.pop("LD_LIBRARY_PATH", None)
-
-              with tempfile.TemporaryDirectory(prefix="cedar-whitelist-") as tmp:
-                  spec = Path(tmp) / "cedar-spec"
-                  subprocess.run(
-                      ["git", "clone", "--depth", "1",
-                       "https://github.com/cedar-policy/cedar-spec", str(spec)],
-                      check=True, env=env,
-                  )
-                  subprocess.run(
-                      ["git", "clone", "--depth", "1",
-                       "https://github.com/cedar-policy/cedar", str(spec / "cedar")],
-                      check=True, env=env,
-                  )
-
-                  cli = spec / "cedar-lean-cli"
-                  subprocess.run(
-                      ["cargo", "generate-lockfile"],
-                      cwd=cli, check=True, env=env,
-                  )
-
-                  lock_path = cli / "Cargo.lock"
-                  with lock_path.open("rb") as f:
-                      lock = tomllib.load(f)
-
-                  crates = sorted(
-                      (p["name"], p["version"])
-                      for p in lock["package"]
-                      if p.get("source", "").startswith("registry+")
-                  )
-
-                  shutil.copy2(lock_path, output / "Cargo.lock")
-                  (output / "crate-whitelist.txt").write_text(
-                      "\n".join(sorted({name for name, _ in crates})) + "\n",
-                      encoding="utf-8",
-                  )
-                  (output / "crate-versions.txt").write_text(
-                      "\n".join(f"{name}@{version}" for name, version in crates) + "\n",
-                      encoding="utf-8",
-                  )
-                  (output / "crate-urls.txt").write_text(
-                      "\n".join(
-                          f"https://static.crates.io/crates/{name}/{name}-{version}.crate"
-                          for name, version in crates
-                      ) + "\n",
-                      encoding="utf-8",
-                  )
-                  print(f"Total package versions: {len(crates)}")
-                  print(f"Output directory: {output}")
-
-          if __name__ == "__main__":
-              main()
-          PY
-
-      - name: Build executable
+      - name: Build and package CLI
+        working-directory: cedar-spec/cedar-lean-cli
         run: |
-          python -m PyInstaller --onefile --name cedar-whitelist cedar-whitelist.py
-          tar -czf cedar-whitelist-linux-x86_64.tar.gz -C dist cedar-whitelist
+          source ../cedar-lean-ffi/set_env_vars.sh
+          cargo build --release
 
-      - name: Run executable
-        run: ./dist/cedar-whitelist --output-dir generated
+          mkdir -p "$GITHUB_WORKSPACE/package/lib"
+          cp target/release/cedar-lean-cli "$GITHUB_WORKSPACE/package/cedar-lean-cli.bin"
+          cp -a "$LEAN_LIB_DIR"/lib*.so* "$GITHUB_WORKSPACE/package/lib/"
+          cp "$GITHUB_WORKSPACE/cvc5-Linux-x86_64-static/bin/cvc5" "$GITHUB_WORKSPACE/package/cvc5"
 
-      - name: Upload executable
+          cat > "$GITHUB_WORKSPACE/package/cedar-lean-cli" <<'SH'
+          #!/usr/bin/env bash
+          set -e
+          dir="$(cd "$(dirname "$0")" && pwd)"
+          export LD_LIBRARY_PATH="$dir/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          export CVC5="$dir/cvc5"
+          exec "$dir/cedar-lean-cli.bin" "$@"
+          SH
+          chmod +x "$GITHUB_WORKSPACE/package/cedar-lean-cli"
+
+      - name: Check packaged CLI
+        run: |
+          env -u LD_LIBRARY_PATH -u CVC5 ./package/cedar-lean-cli --help
+          tar -czf cedar-lean-cli-linux-x86_64.tar.gz -C package .
+
+      - name: Upload CLI
         uses: actions/upload-artifact@v4
         with:
-          name: cedar-whitelist-linux-x86_64
-          path: cedar-whitelist-linux-x86_64.tar.gz
-
-      - name: Upload generated whitelist
-        uses: actions/upload-artifact@v4
-        with:
-          name: cedar-cargo-whitelist
-          path: generated/
+          name: cedar-lean-cli-linux-x86_64
+          path: cedar-lean-cli-linux-x86_64.tar.gz

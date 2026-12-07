@@ -1,0 +1,45 @@
+name: Build Cedar Cargo Whitelist Executable
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install build tool
+        run: python -m pip install pyinstaller==6.22.3
+
+      - name: Build executable
+        run: |
+          python -m PyInstaller --onefile \
+            --name cedar-whitelist \
+            scripts/cedar-whitelist.py
+          tar -czf cedar-whitelist-linux-x86_64.tar.gz -C dist cedar-whitelist
+
+      - name: Install stable Rust
+        run: |
+          rustup update stable
+          rustup default stable
+
+      - name: Run executable
+        run: ./dist/cedar-whitelist --output-dir generated
+
+      - name: Upload executable
+        uses: actions/upload-artifact@v4
+        with:
+          name: cedar-whitelist-linux-x86_64
+          path: cedar-whitelist-linux-x86_64.tar.gz
+
+      - name: Upload generated whitelist
+        uses: actions/upload-artifact@v4
+        with:
+          name: cedar-cargo-whitelist
+          path: generated/
